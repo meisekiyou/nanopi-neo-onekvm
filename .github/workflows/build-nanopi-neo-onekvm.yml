@@ -268,6 +268,148 @@ jobs:
           chmod +x build/userpatches/customize-image.sh
           bash -n build/userpatches/customize-image.sh
 
+      - name: Add kernel patch (fix USB mass storage hang)
+        # 内核 6.18 的 musb 驱动会丢弃“比接收请求早到一步”的 USB 数据包，
+        # 虚拟 U 盘因此卡死，被控机的资源管理器跟着卡住。
+        # 内容有制表符，修改后要同步更新下面的 sha256
+        run: |
+          set -euo pipefail
+          cat > musb.patch <<'PATCH'
+          From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+          From: nanopi-neo-onekvm <nanopi-neo-onekvm@localhost>
+          Date: Tue, 22 Dec 2026 23:00:00 +0800
+          Subject: usb: musb: gadget: do not drop a waiting packet when queueing a
+           request
+
+          Since "usb: musb: Fix hardware lockup on first Rx endpoint request"
+          musb_ep_restart() flushes the RX FIFO. A packet that arrives just before
+          its request is queued has already been ACKed, so the flush loses it for
+          good. f_mass_storage then waits forever for the next command and the host
+          hangs until it times out.
+
+          Leave the packet in the FIFO and receive it from a work item instead.
+          ---
+           drivers/usb/musb/musb_gadget.c | 51 +++++++++++++++++++++++++++++++++++++-----
+           drivers/usb/musb/musb_gadget.h |  3 +++
+           2 files changed, 48 insertions(+), 6 deletions(-)
+
+          diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+          index caf4d4cd4..1ba3c1e52 100644
+          --- a/drivers/usb/musb/musb_gadget.c
+          +++ b/drivers/usb/musb/musb_gadget.c
+          @@ -1157,23 +1157,50 @@ void musb_free_request(struct usb_ep *ep, struct usb_request *req)
+           	kfree(request);
+           }
+           
+          +/*
+          + * Receive a packet that was already waiting in the FIFO when its request was
+          + * queued. The interrupt for it has been consumed, so nothing else would.
+          + * This cannot be done directly from musb_ep_restart(), because completing the
+          + * request from within usb_ep_queue() may deadlock in the gadget driver.
+          + */
+          +static void musb_ep_rx_kick(struct work_struct *work)
+          +{
+          +	struct musb_ep *musb_ep = container_of(work, struct musb_ep, rx_kick);
+          +	struct musb *musb = musb_ep->musb;
+          +	struct musb_request *req;
+          +	unsigned long flags;
+          +
+          +	spin_lock_irqsave(&musb->lock, flags);
+          +	if (musb_ep->desc) {
+          +		if (musb_ep->busy) {
+          +			/* a completion is running, try again afterwards */
+          +			schedule_work(&musb_ep->rx_kick);
+          +		} else {
+          +			req = next_request(musb_ep);
+          +			if (req) {
+          +				musb_ep_select(musb->mregs,
+          +					       musb_ep->current_epnum);
+          +				rxstate(musb, req);
+          +			}
+          +		}
+          +	}
+          +	spin_unlock_irqrestore(&musb->lock, flags);
+          +}
+          +
+           /*
+            * Context: controller locked, IRQs blocked.
+            */
+           void musb_ep_restart(struct musb *musb, struct musb_request *req)
+           {
+          -	u16 csr;
+           	void __iomem *epio = req->ep->hw_ep->regs;
+           
+           	trace_musb_req_start(req);
+           	musb_ep_select(musb->mregs, req->epnum);
+           	if (req->tx) {
+           		txstate(musb, req);
+          -	} else {
+          -		csr = musb_readw(epio, MUSB_RXCSR);
+          -		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
+          -		musb_writew(epio, MUSB_RXCSR, csr);
+          -		musb_writew(epio, MUSB_RXCSR, csr);
+          +	} else if (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY) {
+          +		/* never flush: the host has already seen this packet ACKed */
+          +		schedule_work(&req->ep->rx_kick);
+           	}
+           }
+           
+          @@ -1703,6 +1730,7 @@ init_peripheral_ep(struct musb *musb, struct musb_ep *ep, u8 epnum, int is_in)
+           	ep->is_in = is_in;
+           
+           	INIT_LIST_HEAD(&ep->req_list);
+          +	INIT_WORK(&ep->rx_kick, musb_ep_rx_kick);
+           
+           	sprintf(ep->name, "ep%d%s", epnum,
+           			(!epnum || hw_ep->is_shared_fifo) ? "" : (
+          @@ -1807,11 +1835,22 @@ int musb_gadget_setup(struct musb *musb)
+           
+           void musb_gadget_cleanup(struct musb *musb)
+           {
+          +	int epnum;
+          +
+           	if (musb->port_mode == MUSB_HOST)
+           		return;
+           
+           	cancel_delayed_work_sync(&musb->gadget_work);
+           	usb_del_gadget_udc(&musb->g);
+          +
+          +	for (epnum = 0; epnum < musb->nr_endpoints; epnum++) {
+          +		struct musb_hw_ep *hw_ep = &musb->endpoints[epnum];
+          +
+          +		if (hw_ep->ep_in.musb)
+          +			cancel_work_sync(&hw_ep->ep_in.rx_kick);
+          +		if (hw_ep->ep_out.musb)
+          +			cancel_work_sync(&hw_ep->ep_out.rx_kick);
+          +	}
+           }
+           
+           /*
+          diff --git a/drivers/usb/musb/musb_gadget.h b/drivers/usb/musb/musb_gadget.h
+          index f49f25b3b..92d636b1f 100644
+          --- a/drivers/usb/musb/musb_gadget.h
+          +++ b/drivers/usb/musb/musb_gadget.h
+          @@ -94,6 +94,9 @@ struct musb_ep {
+           	u8				busy;
+           
+           	u8				hb_mult;
+          +
+          +	/* picks up a packet that arrived before its request was queued */
+          +	struct work_struct		rx_kick;
+           };
+           
+           #define to_musb_ep(ep)	container_of((ep), struct musb_ep, end_point)
+          -- 
+          Armbian
+          PATCH
+          echo "d481b9c445f41b9e0fde7fdd41bf3c685bfbacda97df0f0c98de4394c0ed9ea9  musb.patch" | sha256sum -c
+          for dir in build/patch/kernel/archive/sunxi-*; do
+            dest="build/userpatches/kernel/archive/$(basename "$dir")"
+            mkdir -p "$dest"
+            cp musb.patch "$dest/usb-musb-gadget-do-not-drop-waiting-packet.patch"
+          done
+          ls -R build/userpatches/kernel
+
       - name: Restore Armbian package cache
         uses: actions/cache/restore@v6
         with:
