@@ -242,21 +242,25 @@ jobs:
           echo "user_overlays=neo-otg-only" >> /boot/armbianEnv.txt
 
           echo ">>> 256MB RAM tuning"
-          # 默认 CMA 会预留约 20% 内存；无显示输出，16M 足够
-          echo "extraargs=cma=16M" >> /boot/armbianEnv.txt
+          # 默认 CMA 会预留约 20% 内存；无显示输出，32M 足够
+          echo "extraargs=cma=32M" >> /boot/armbianEnv.txt
           # /run 默认是内存的 10%，过小时 systemd 会拒绝 daemon-reload
           install -d /etc/initramfs-tools/conf.d
           echo "RUNSIZE=32M" > /etc/initramfs-tools/conf.d/one-kvm-lowmem.conf
-          # 日志只留少量在内存里；zram swap 保持 Armbian 默认（开启）
-          echo "ENABLED=false" >> /etc/default/armbian-ramlog
-          install -d /etc/systemd/journald.conf.d
-          printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=4M\n' \
-            > /etc/systemd/journald.conf.d/one-kvm-lowmem.conf
           # 避免后台 apt 任务和 KVM 抢内存（仍可手动 apt update）
           systemctl mask apt-daily.timer apt-daily-upgrade.timer
           install -d /etc/systemd/system/one-kvm.service.d
           printf '[Service]\nEnvironment=MALLOC_ARENA_MAX=2\nOOMScoreAdjust=-800\n' \
             > /etc/systemd/system/one-kvm.service.d/lowmem.conf
+
+          echo ">>> Hold kernel packages"
+          # 锁定内核、设备树和 U-Boot，apt upgrade 不会升级它们；其他软件包照常更新
+          # 解锁：apt-mark unhold $(apt-mark showhold)
+          mapfile -t kernel_pkgs < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' \
+            | awk '$1 == "installed" && $2 ~ /^linux-(image|dtb|u-boot)-/ { print $2 }')
+          printf '%s\n' "${kernel_pkgs[@]}" | grep -q '^linux-image-'
+          printf '%s\n' "${kernel_pkgs[@]}" | grep -q '^linux-dtb-'
+          apt-mark hold "${kernel_pkgs[@]}"
 
           apt-get clean
           echo ">>> customization finished"
