@@ -152,9 +152,25 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, sqlite3
-          config = {"hid": {"otg_profile": "custom", "otg_functions": {
-              "keyboard": True, "mouse_relative": True,
-              "mouse_absolute": True, "consumer": False}}}
+          # ATX 引脚。gpiochip0 是 H3 主 GPIO 控制器，编号 = 组序号 * 32 + 组内序号
+          # 按键高电平触发，指示灯低电平触发
+          def gpio(pin, active_level):
+              return {"enabled": True, "device": "/dev/gpiochip0",
+                      "pin": pin, "active_level": active_level}
+
+          config = {
+              "hid": {"otg_profile": "custom", "otg_functions": {
+                  "keyboard": True, "mouse_relative": True,
+                  "mouse_absolute": True, "consumer": False}},
+              "atx": {
+                  "enabled": True,
+                  "driver": "gpio",
+                  "hdd": gpio(2, "low"),       # PA2  硬盘灯
+                  "led": gpio(3, "low"),       # PA3  电源灯
+                  "reset": gpio(200, "high"),  # PG8  复位键
+                  "power": gpio(201, "high"),  # PG9  电源键
+              },
+          }
           db = sqlite3.connect("one-kvm.db")
           db.execute("""CREATE TABLE IF NOT EXISTS config (
               key TEXT PRIMARY KEY,
