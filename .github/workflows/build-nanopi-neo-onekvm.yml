@@ -107,6 +107,43 @@ jobs:
             https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.armhf
           echo "8240c8438b68d3b10b0e1a4e7c914d70fca6a7606b516f40bf40adfa1044d801  ttyd" | sha256sum -c
 
+      - name: Build libyuv if the deb lacks it
+        env:
+          TAG: ${{ steps.onekvm.outputs.ref }}
+        # One-KVM 0.3.0 的 armhf deb 动态链接了 libyuv.so，却没有打包它，也没声明依赖。
+        # 发行版自带的 libyuv 版本太旧（缺 RGB24ToNV12），所以用 One-KVM 锁定的版本编译。
+        run: |
+          set -euo pipefail
+          overlay="$PWD/build/userpatches/overlay"
+          dpkg-deb -x "$overlay/one-kvm.deb" deb-root
+          if ! readelf -d deb-root/usr/bin/one-kvm | grep -q 'NEEDED.*\[libyuv\.so\]' \
+            || [ -n "$(find deb-root -name 'libyuv.so*')" ]; then
+            echo "这个版本不需要补 libyuv"
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++-arm-linux-gnueabihf
+          git clone --depth 1 --branch "$TAG" https://github.com/mofeng-git/One-KVM.git one-kvm-src
+          sudo bash one-kvm-src/build/cross/build-native.sh armv7 jpeg
+          sudo bash one-kvm-src/build/cross/build-native.sh armv7 yuv
+          arm-linux-gnueabihf-strip -o "$overlay/libyuv.so" /usr/arm-linux-gnueabihf/lib/libyuv.so
+          ls -l "$overlay"
+
+      - name: Preflight - run One-KVM in an armhf container
+        # 在花几十分钟做镜像之前，先确认程序在目标系统上能跑
+        run: |
+          docker run --rm --platform linux/arm/v7 \
+            -v "$PWD/build/userpatches/overlay:/overlay:ro" \
+            "debian:${RELEASE}-slim" bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              ln -s /bin/true /usr/bin/systemctl
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends /overlay/one-kvm.deb > /dev/null
+              if [ -f /overlay/libyuv.so ]; then
+                install -m 644 /overlay/libyuv.so /usr/lib/arm-linux-gnueabihf/libyuv.so
+              fi
+              LD_BIND_NOW=1 /usr/bin/one-kvm --version'
+
       - name: Prepare One-KVM default config
         working-directory: build/userpatches/overlay
         # H3 的 MUSB 控制器只有 4 个 IN / 4 个 OUT 端点。One-KVM 默认的 4 个 HID 功能
@@ -144,9 +181,13 @@ jobs:
           install -m 755 "$SRC/ttyd" /usr/bin/ttyd
           apt-get update
           apt-get install -y --no-install-recommends "$SRC/one-kvm.deb" device-tree-compiler
+          if [ -f "$SRC/libyuv.so" ]; then
+            install -m 644 "$SRC/libyuv.so" /usr/lib/arm-linux-gnueabihf/libyuv.so
+            ldconfig
+          fi
           systemctl enable one-kvm.service
-          # 在 qemu 下真正运行一次，提前发现缺库或 ABI 不匹配
-          /usr/bin/one-kvm --version
+          # 在 qemu 下真正运行一次；LD_BIND_NOW 会检查所有符号，提前发现缺库或版本不匹配
+          LD_BIND_NOW=1 /usr/bin/one-kvm --version
 
           echo ">>> USB OTG"
           # Armbian 默认加载 g_serial，会独占唯一的 UDC，One-KVM 就无法创建键鼠设备
@@ -182,6 +223,13 @@ jobs:
           chmod +x build/userpatches/customize-image.sh
           bash -n build/userpatches/customize-image.sh
 
+      - name: Restore Armbian package cache
+        uses: actions/cache/restore@v6
+        with:
+          path: build/output/packages-hashed
+          key: armbian-${{ env.KERNEL_BRANCH }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: armbian-${{ env.KERNEL_BRANCH }}-
+
       - name: Build image
         working-directory: build
         run: |
@@ -192,7 +240,16 @@ jobs:
             BUILD_MINIMAL=yes \
             BUILD_DESKTOP=no \
             KERNEL_CONFIGURE=no \
+            KEEP_HASHED_DEB_ARTIFACTS=yes \
             COMPRESS_OUTPUTIMAGE=sha,xz
+
+      # 即使后面的步骤失败也保存，重跑时不必再编译内核
+      - name: Save Armbian package cache
+        if: always() && hashFiles('build/output/packages-hashed/**') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: build/output/packages-hashed
+          key: armbian-${{ env.KERNEL_BRANCH }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Collect image
         id: out
