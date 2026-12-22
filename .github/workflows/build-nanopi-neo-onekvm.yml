@@ -2,30 +2,15 @@ name: Build NanoPi Neo One-KVM Image
 
 on:
   push:
-    paths:
-      - .github/workflows/build-nanopi-neo-onekvm.yml
+    paths: [.github/workflows/build-nanopi-neo-onekvm.yml, scripts/**, patches/**]
   workflow_dispatch:
     inputs:
       armbian_ref:
-        description: "Armbian 构建框架分支：auto = 最新稳定分支 (vYY.MM)，也可填 main"
+        description: "Armbian 分支：auto = 最新稳定分支，也可填 main"
         default: auto
       onekvm_ref:
-        description: "One-KVM Release：auto = 最新（含预发布），也可填具体 tag，如 v261208"
+        description: "One-KVM 版本：auto = 最新（含预发布），也可填 tag，如 v261208"
         default: auto
-      release:
-        description: "系统版本"
-        type: choice
-        default: trixie
-        options: [trixie, bookworm]
-      kernel_branch:
-        description: "内核分支：current = LTS，edge = 较新的主线"
-        type: choice
-        default: current
-        options: [current, edge]
-      publish:
-        description: "发布到 GitHub Release"
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -36,417 +21,53 @@ concurrency:
 
 jobs:
   image:
-    name: Armbian image
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
-      RELEASE: ${{ inputs.release || 'trixie' }}
-      KERNEL_BRANCH: ${{ inputs.kernel_branch || 'current' }}
+      RELEASE: trixie
+      ARMBIAN_REF: ${{ inputs.armbian_ref || 'auto' }}
+      ONEKVM_REF: ${{ inputs.onekvm_ref || 'auto' }}
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/share/swift
-          df -h /
+      - uses: actions/checkout@v7
+        with:
+          path: repo
 
-      - name: Set up QEMU (run ARM binaries on x86)
-        uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@v4
         with:
           platforms: arm
 
-      - name: Verify ARM emulation
-        run: |
-          cat /proc/sys/fs/binfmt_misc/qemu-arm
-          grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-arm
-
-      - name: Checkout Armbian build framework
+      - name: Get Armbian build framework
         id: armbian
-        env:
-          WANT: ${{ inputs.armbian_ref || 'auto' }}
         run: |
-          set -euo pipefail
-          repo=https://github.com/armbian/build.git
-          ref="$WANT"
-          if [ "$ref" = auto ]; then
-            ref=$(git ls-remote --heads "$repo" | grep -oE 'refs/heads/v[0-9]{2}\.[0-9]{2}$' \
-              | sed 's|refs/heads/||' | sort -V | tail -1)
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup # 腾出硬盘空间
+          sed -i 's/\r$//' repo/scripts/* repo/patches/kernel/* # 去掉 Windows 换行符
+          url=https://github.com/armbian/build
+          if [ "$ARMBIAN_REF" = auto ]; then
+            ARMBIAN_REF=$(git ls-remote --heads $url | grep -oE '/v[0-9]{2}\.[0-9]{2}$' | tr -d / | sort -V | tail -1)
           fi
-          git clone --depth 1 --branch "$ref" "$repo" build
-          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
+          git clone --depth 1 --branch "$ARMBIAN_REF" $url build
+          echo "ref=$ARMBIAN_REF" >> "$GITHUB_OUTPUT"
 
-      - name: Download One-KVM release deb
+      - name: Prepare One-KVM and patches
         id: onekvm
         env:
           GH_TOKEN: ${{ github.token }}
-          WANT: ${{ inputs.onekvm_ref || 'auto' }}
-        run: |
-          set -euo pipefail
-          # 选出 tag 最新、且带有 armhf deb 的 Release
-          gh api 'repos/mofeng-git/One-KVM/releases?per_page=50' > releases.json
-          read -r tag url < <(jq -r --arg want "$WANT" '
-            [ .[] | select($want == "auto" or .tag_name == $want)
-              | .tag_name as $tag | .assets[]
-              | select(.name | test("^one-kvm_.*_armhf\\.deb$"))
-              | {tag: $tag, url: .browser_download_url} ]
-            | sort_by(.tag) | last // empty | "\(.tag) \(.url)"' releases.json) || {
-            echo "::error::没有找到 One-KVM Release ($WANT) 的 armhf deb"; exit 1; }
-          deb=build/userpatches/overlay/one-kvm.deb
-          mkdir -p "$(dirname "$deb")"
-          curl -fsSL --retry 3 -o "$deb" "$url"
-          dpkg-deb --info "$deb"
-          test "$(dpkg-deb -f "$deb" Architecture)" = armhf
-          {
-            echo "ref=$tag"
-            echo "version=$(dpkg-deb -f "$deb" Version)"
-          } | tee -a "$GITHUB_OUTPUT"
+        run: bash repo/scripts/prepare.sh
 
-      - name: Download ttyd (web terminal)
-        working-directory: build/userpatches/overlay
-        run: |
-          curl -fsSL --retry 3 -o ttyd \
-            https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.armhf
-          echo "8240c8438b68d3b10b0e1a4e7c914d70fca6a7606b516f40bf40adfa1044d801  ttyd" | sha256sum -c
-
-      - name: Build libyuv if the deb lacks it
-        env:
-          TAG: ${{ steps.onekvm.outputs.ref }}
-        # One-KVM 0.3.0 的 armhf deb 动态链接了 libyuv.so，却没有打包它，也没声明依赖。
-        # 发行版自带的 libyuv 版本太旧（缺 RGB24ToNV12），所以用 One-KVM 锁定的版本编译。
-        run: |
-          set -euo pipefail
-          overlay="$PWD/build/userpatches/overlay"
-          dpkg-deb -x "$overlay/one-kvm.deb" deb-root
-          if ! readelf -d deb-root/usr/bin/one-kvm | grep -q 'NEEDED.*\[libyuv\.so\]' \
-            || [ -n "$(find deb-root -name 'libyuv.so*')" ]; then
-            echo "这个版本不需要补 libyuv"
-            exit 0
-          fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++-arm-linux-gnueabihf
-          git clone --depth 1 --branch "$TAG" https://github.com/mofeng-git/One-KVM.git one-kvm-src
-          sudo bash one-kvm-src/build/cross/build-native.sh armv7 jpeg
-          sudo bash one-kvm-src/build/cross/build-native.sh armv7 yuv
-          arm-linux-gnueabihf-strip -o "$overlay/libyuv.so" /usr/arm-linux-gnueabihf/lib/libyuv.so
-          ls -l "$overlay"
-
-      - name: Preflight - run One-KVM in an armhf container
-        # 在花几十分钟做镜像之前，先确认程序在目标系统上能跑
-        run: |
-          docker run --rm --platform linux/arm/v7 \
-            -v "$PWD/build/userpatches/overlay:/overlay:ro" \
-            "debian:${RELEASE}-slim" bash -euc '
-              export DEBIAN_FRONTEND=noninteractive
-              ln -s /bin/true /usr/bin/systemctl
-              apt-get update -qq
-              apt-get install -y -qq --no-install-recommends /overlay/one-kvm.deb > /dev/null
-              if [ -f /overlay/libyuv.so ]; then
-                install -m 644 /overlay/libyuv.so /usr/lib/arm-linux-gnueabihf/libyuv.so
-              fi
-              LD_BIND_NOW=1 /usr/bin/one-kvm --version'
-
-      - name: Prepare One-KVM default config
-        working-directory: build/userpatches/overlay
-        # H3 的 MUSB 控制器只有 4 个 IN / 4 个 OUT 端点。One-KVM 默认的 4 个 HID 功能
-        # 会把端点占满，再开虚拟 U 盘就会绑定失败。这里预先关掉“多媒体键”，
-        # 键盘 + 相对鼠标 + 绝对鼠标 + 虚拟 U 盘刚好用完 4 个。
-        run: |
-          python3 - <<'PY'
-          import json, sqlite3
-          # ATX 引脚。gpiochip0 是 H3 主 GPIO 控制器，编号 = 组序号 * 32 + 组内序号
-          # 按键高电平触发，指示灯低电平触发
-          def gpio(pin, active_level):
-              return {"enabled": True, "device": "/dev/gpiochip0",
-                      "pin": pin, "active_level": active_level}
-
-          config = {
-              "hid": {"otg_profile": "custom", "otg_functions": {
-                  "keyboard": True, "mouse_relative": True,
-                  "mouse_absolute": True, "consumer": False}},
-              "atx": {
-                  "enabled": True,
-                  "driver": "gpio",
-                  "hdd": gpio(2, "low"),       # PA2  硬盘灯
-                  "led": gpio(3, "low"),       # PA3  电源灯
-                  "reset": gpio(200, "high"),  # PG8  复位键
-                  "power": gpio(201, "high"),  # PG9  电源键
-              },
-          }
-          db = sqlite3.connect("one-kvm.db")
-          db.execute("""CREATE TABLE IF NOT EXISTS config (
-              key TEXT PRIMARY KEY,
-              value TEXT NOT NULL,
-              updated_at TEXT NOT NULL DEFAULT (datetime('now')))""")
-          db.execute("INSERT INTO config (key, value) VALUES ('app_config', ?)",
-                     (json.dumps(config),))
-          db.commit()
-          db.close()
-          PY
-
-      - name: Write image customization script
-        run: |
-          cat > build/userpatches/customize-image.sh <<'CUSTOMIZE'
-          #!/bin/bash
-          # 由 Armbian 在目标系统的 chroot 中执行，任何一步失败都会中止构建
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          SRC=/tmp/overlay
-
-          echo ">>> One-KVM"
-          install -d -m 755 /etc/one-kvm
-          install -m 600 "$SRC/one-kvm.db" /etc/one-kvm/one-kvm.db
-          install -m 755 "$SRC/ttyd" /usr/bin/ttyd
-          apt-get update
-          apt-get install -y --no-install-recommends "$SRC/one-kvm.deb" device-tree-compiler
-          if [ -f "$SRC/libyuv.so" ]; then
-            install -m 644 "$SRC/libyuv.so" /usr/lib/arm-linux-gnueabihf/libyuv.so
-            ldconfig
-          fi
-          systemctl enable one-kvm.service
-          # 在 qemu 下真正运行一次；LD_BIND_NOW 会检查所有符号，提前发现缺库或版本不匹配
-          LD_BIND_NOW=1 /usr/bin/one-kvm --version
-
-          echo ">>> USB OTG"
-          # Armbian 默认加载 g_serial，会独占唯一的 UDC，One-KVM 就无法创建键鼠设备
-          echo libcomposite > /etc/modules
-          echo "blacklist g_serial" > /etc/modprobe.d/one-kvm-otg.conf
-          # 主线设备树已把 NEO 的 OTG 口设为 peripheral，这里只做校验
-          dtb=$(find /boot/ -name sun8i-h3-nanopi-neo.dtb | head -n 1)
-          test -n "$dtb"
-          node=/soc/usb@1c19000
-          test "$(fdtget -t s "$dtb" "$node" dr_mode)" = peripheral
-          test "$(fdtget -t s "$dtb" "$node" status)" = okay
-
-          # OTG 口还接着 EHCI0/OHCI0。Armbian v26.11 的内核里，EHCI0 启动时会把 PHY 抢成
-          # host 模式（dmesg: "Changing dr_mode to 1"），被控机就识别不到键鼠，所以禁用这两个控制器。
-          # 不影响 USB-A 口（1c1d000）
-          install -d /boot/overlay-user
-          dtc -@ -q -I dts -O dtb -o /boot/overlay-user/neo-otg-only.dtbo <<'DTS'
-          /dts-v1/;
-          /plugin/;
-          / {
-            compatible = "allwinner,sun8i-h3";
-            fragment@0 {
-              target-path = "/soc/usb@1c1a000";
-              __overlay__ { status = "disabled"; };
-            };
-            fragment@1 {
-              target-path = "/soc/usb@1c1a400";
-              __overlay__ { status = "disabled"; };
-            };
-          };
-          DTS
-          fdtoverlay -i "$dtb" -o /tmp/neo-check.dtb /boot/overlay-user/neo-otg-only.dtbo
-          test "$(fdtget -t s /tmp/neo-check.dtb /soc/usb@1c1a000 status)" = disabled
-          test "$(fdtget -t s /tmp/neo-check.dtb /soc/usb@1c1a400 status)" = disabled
-          rm -f /tmp/neo-check.dtb
-          echo "user_overlays=neo-otg-only" >> /boot/armbianEnv.txt
-
-          echo ">>> 256MB RAM tuning"
-          # 默认 CMA 会预留约 20% 内存；无显示输出，32M 足够
-          echo "extraargs=cma=32M" >> /boot/armbianEnv.txt
-          # /run 默认是内存的 10%，过小时 systemd 会拒绝 daemon-reload
-          install -d /etc/initramfs-tools/conf.d
-          echo "RUNSIZE=32M" > /etc/initramfs-tools/conf.d/one-kvm-lowmem.conf
-          # 避免后台 apt 任务和 KVM 抢内存（仍可手动 apt update）
-          systemctl mask apt-daily.timer apt-daily-upgrade.timer
-          install -d /etc/systemd/system/one-kvm.service.d
-          printf '[Service]\nEnvironment=MALLOC_ARENA_MAX=2\nOOMScoreAdjust=-800\n' \
-            > /etc/systemd/system/one-kvm.service.d/lowmem.conf
-
-          echo ">>> Hold kernel packages"
-          # 锁定内核、设备树和 U-Boot，apt upgrade 不会升级它们；其他软件包照常更新
-          # 解锁：apt-mark unhold $(apt-mark showhold)
-          mapfile -t kernel_pkgs < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' \
-            | awk '$1 == "installed" && $2 ~ /^linux-(image|dtb|u-boot)-/ { print $2 }')
-          printf '%s\n' "${kernel_pkgs[@]}" | grep -q '^linux-image-'
-          printf '%s\n' "${kernel_pkgs[@]}" | grep -q '^linux-dtb-'
-          apt-mark hold "${kernel_pkgs[@]}"
-
-          apt-get clean
-          echo ">>> customization finished"
-          CUSTOMIZE
-          chmod +x build/userpatches/customize-image.sh
-          bash -n build/userpatches/customize-image.sh
-
-      - name: Add kernel patch (fix USB mass storage hang)
-        # 内核 6.18 的 musb 驱动会丢弃“比接收请求早到一步”的 USB 数据包，
-        # 虚拟 U 盘因此卡死，被控机的资源管理器跟着卡住。
-        # 内容有制表符，修改后要同步更新下面的 sha256
-        run: |
-          set -euo pipefail
-          cat > musb.patch <<'PATCH'
-          From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-          From: nanopi-neo-onekvm <nanopi-neo-onekvm@localhost>
-          Date: Tue, 22 Dec 2026 23:00:00 +0800
-          Subject: usb: musb: gadget: do not drop a waiting packet when queueing a
-           request
-
-          Since "usb: musb: Fix hardware lockup on first Rx endpoint request"
-          musb_ep_restart() flushes the RX FIFO. A packet that arrives just before
-          its request is queued has already been ACKed, so the flush loses it for
-          good. f_mass_storage then waits forever for the next command and the host
-          hangs until it times out.
-
-          Leave the packet in the FIFO and receive it from a work item instead.
-          ---
-           drivers/usb/musb/musb_gadget.c | 51 +++++++++++++++++++++++++++++++++++++-----
-           drivers/usb/musb/musb_gadget.h |  3 +++
-           2 files changed, 48 insertions(+), 6 deletions(-)
-
-          diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
-          index caf4d4cd4..1ba3c1e52 100644
-          --- a/drivers/usb/musb/musb_gadget.c
-          +++ b/drivers/usb/musb/musb_gadget.c
-          @@ -1157,23 +1157,50 @@ void musb_free_request(struct usb_ep *ep, struct usb_request *req)
-           	kfree(request);
-           }
-           
-          +/*
-          + * Receive a packet that was already waiting in the FIFO when its request was
-          + * queued. The interrupt for it has been consumed, so nothing else would.
-          + * This cannot be done directly from musb_ep_restart(), because completing the
-          + * request from within usb_ep_queue() may deadlock in the gadget driver.
-          + */
-          +static void musb_ep_rx_kick(struct work_struct *work)
-          +{
-          +	struct musb_ep *musb_ep = container_of(work, struct musb_ep, rx_kick);
-          +	struct musb *musb = musb_ep->musb;
-          +	struct musb_request *req;
-          +	unsigned long flags;
-          +
-          +	spin_lock_irqsave(&musb->lock, flags);
-          +	if (musb_ep->desc) {
-          +		if (musb_ep->busy) {
-          +			/* a completion is running, try again afterwards */
-          +			schedule_work(&musb_ep->rx_kick);
-          +		} else {
-          +			req = next_request(musb_ep);
-          +			if (req) {
-          +				musb_ep_select(musb->mregs,
-          +					       musb_ep->current_epnum);
-          +				rxstate(musb, req);
-          +			}
-          +		}
-          +	}
-          +	spin_unlock_irqrestore(&musb->lock, flags);
-          +}
-          +
-           /*
-            * Context: controller locked, IRQs blocked.
-            */
-           void musb_ep_restart(struct musb *musb, struct musb_request *req)
-           {
-          -	u16 csr;
-           	void __iomem *epio = req->ep->hw_ep->regs;
-           
-           	trace_musb_req_start(req);
-           	musb_ep_select(musb->mregs, req->epnum);
-           	if (req->tx) {
-           		txstate(musb, req);
-          -	} else {
-          -		csr = musb_readw(epio, MUSB_RXCSR);
-          -		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-          -		musb_writew(epio, MUSB_RXCSR, csr);
-          -		musb_writew(epio, MUSB_RXCSR, csr);
-          +	} else if (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY) {
-          +		/* never flush: the host has already seen this packet ACKed */
-          +		schedule_work(&req->ep->rx_kick);
-           	}
-           }
-           
-          @@ -1703,6 +1730,7 @@ init_peripheral_ep(struct musb *musb, struct musb_ep *ep, u8 epnum, int is_in)
-           	ep->is_in = is_in;
-           
-           	INIT_LIST_HEAD(&ep->req_list);
-          +	INIT_WORK(&ep->rx_kick, musb_ep_rx_kick);
-           
-           	sprintf(ep->name, "ep%d%s", epnum,
-           			(!epnum || hw_ep->is_shared_fifo) ? "" : (
-          @@ -1807,11 +1835,22 @@ int musb_gadget_setup(struct musb *musb)
-           
-           void musb_gadget_cleanup(struct musb *musb)
-           {
-          +	int epnum;
-          +
-           	if (musb->port_mode == MUSB_HOST)
-           		return;
-           
-           	cancel_delayed_work_sync(&musb->gadget_work);
-           	usb_del_gadget_udc(&musb->g);
-          +
-          +	for (epnum = 0; epnum < musb->nr_endpoints; epnum++) {
-          +		struct musb_hw_ep *hw_ep = &musb->endpoints[epnum];
-          +
-          +		if (hw_ep->ep_in.musb)
-          +			cancel_work_sync(&hw_ep->ep_in.rx_kick);
-          +		if (hw_ep->ep_out.musb)
-          +			cancel_work_sync(&hw_ep->ep_out.rx_kick);
-          +	}
-           }
-           
-           /*
-          diff --git a/drivers/usb/musb/musb_gadget.h b/drivers/usb/musb/musb_gadget.h
-          index f49f25b3b..92d636b1f 100644
-          --- a/drivers/usb/musb/musb_gadget.h
-          +++ b/drivers/usb/musb/musb_gadget.h
-          @@ -94,6 +94,9 @@ struct musb_ep {
-           	u8				busy;
-           
-           	u8				hb_mult;
-          +
-          +	/* picks up a packet that arrived before its request was queued */
-          +	struct work_struct		rx_kick;
-           };
-           
-           #define to_musb_ep(ep)	container_of((ep), struct musb_ep, end_point)
-          -- 
-          Armbian
-          PATCH
-          echo "d481b9c445f41b9e0fde7fdd41bf3c685bfbacda97df0f0c98de4394c0ed9ea9  musb.patch" | sha256sum -c
-          for dir in build/patch/kernel/archive/sunxi-*; do
-            dest="build/userpatches/kernel/archive/$(basename "$dir")"
-            mkdir -p "$dest"
-            cp musb.patch "$dest/usb-musb-gadget-do-not-drop-waiting-packet.patch"
-          done
-          ls -R build/userpatches/kernel
-
-      - name: Restore Armbian package cache
-        uses: actions/cache/restore@v6
+      - name: Cache kernel packages
+        uses: actions/cache@v6
         with:
           path: build/output/packages-hashed
-          key: armbian-${{ env.KERNEL_BRANCH }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: armbian-${{ env.KERNEL_BRANCH }}-
+          key: armbian-current-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: armbian-current-
 
       - name: Build image
         working-directory: build
         run: |
-          ./compile.sh build \
-            BOARD=nanopineo \
-            BRANCH="$KERNEL_BRANCH" \
-            RELEASE="$RELEASE" \
-            BUILD_MINIMAL=yes \
-            BUILD_DESKTOP=no \
-            KERNEL_CONFIGURE=no \
-            KEEP_HASHED_DEB_ARTIFACTS=yes \
-            COMPRESS_OUTPUTIMAGE=sha,xz
-
-      # 即使后面的步骤失败也保存，重跑时不必再编译内核
-      - name: Save Armbian package cache
-        if: always() && hashFiles('build/output/packages-hashed/**') != ''
-        uses: actions/cache/save@v6
-        with:
-          path: build/output/packages-hashed
-          key: armbian-${{ env.KERNEL_BRANCH }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Collect image
-        id: out
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          sudo find build/output/images -type f -name '*.img.xz*' -exec cp -v {} out/ \;
-          sudo chown -R "$USER" out
-          ls -lh out
-          test -n "$(find out -name '*.img.xz')"
+          ./compile.sh build BOARD=nanopineo BRANCH=current RELEASE="$RELEASE" \
+            BUILD_MINIMAL=yes BUILD_DESKTOP=no KERNEL_CONFIGURE=no \
+            KEEP_HASHED_DEB_ARTIFACTS=yes COMPRESS_OUTPUTIMAGE=sha,xz
+          sudo chown -R "$USER" output
 
       - name: Upload build logs
         if: failure()
@@ -454,29 +75,16 @@ jobs:
         with:
           name: armbian-logs
           path: build/output/logs
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload image artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: nanopi-neo-onekvm-image
-          path: out/
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Publish release
-        if: github.event_name == 'push' || inputs.publish
         uses: softprops/action-gh-release@v3
         with:
           tag_name: neo-onekvm-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           name: NanoPi Neo One-KVM ${{ steps.onekvm.outputs.version }} (${{ steps.onekvm.outputs.ref }})
           fail_on_unmatched_files: true
-          files: out/*
+          files: build/output/images/**/*.img.xz*
           body: |
-            - One-KVM: ${{ steps.onekvm.outputs.version }} (`${{ steps.onekvm.outputs.ref }}`)
-            - Armbian: `${{ steps.armbian.outputs.ref }}` / ${{ env.RELEASE }} / 内核 ${{ env.KERNEL_BRANCH }}
-            - Web: `http://<设备IP>:8080`，首次访问会进入初始化向导
-            - SSH: `root` / `1234`，首次登录会要求修改密码
+            - One-KVM `${{ steps.onekvm.outputs.ref }}`，Armbian `${{ steps.armbian.outputs.ref }}` / ${{ env.RELEASE }}
+            - Web：`http://<设备IP>:8080`
+            - SSH：`root` / `1234`，首次登录会要求修改密码
