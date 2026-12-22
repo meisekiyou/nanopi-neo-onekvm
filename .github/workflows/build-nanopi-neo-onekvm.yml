@@ -49,6 +49,16 @@ jobs:
             /opt/hostedtoolcache/CodeQL /usr/share/swift
           df -h /
 
+      - name: Set up QEMU (run ARM binaries on x86)
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm
+
+      - name: Verify ARM emulation
+        run: |
+          cat /proc/sys/fs/binfmt_misc/qemu-arm
+          grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-arm
+
       - name: Checkout Armbian build framework
         id: armbian
         env:
