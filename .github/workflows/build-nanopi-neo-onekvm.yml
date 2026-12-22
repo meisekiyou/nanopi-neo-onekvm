@@ -200,6 +200,31 @@ jobs:
           test "$(fdtget -t s "$dtb" "$node" dr_mode)" = peripheral
           test "$(fdtget -t s "$dtb" "$node" status)" = okay
 
+          # OTG 口还接着 EHCI0/OHCI0。Armbian v26.11 的内核里，EHCI0 启动时会把 PHY 抢成
+          # host 模式（dmesg: "Changing dr_mode to 1"），被控机就识别不到键鼠，所以禁用这两个控制器。
+          # 不影响 USB-A 口（1c1d000）
+          install -d /boot/overlay-user
+          dtc -@ -q -I dts -O dtb -o /boot/overlay-user/neo-otg-only.dtbo <<'DTS'
+          /dts-v1/;
+          /plugin/;
+          / {
+            compatible = "allwinner,sun8i-h3";
+            fragment@0 {
+              target-path = "/soc/usb@1c1a000";
+              __overlay__ { status = "disabled"; };
+            };
+            fragment@1 {
+              target-path = "/soc/usb@1c1a400";
+              __overlay__ { status = "disabled"; };
+            };
+          };
+          DTS
+          fdtoverlay -i "$dtb" -o /tmp/neo-check.dtb /boot/overlay-user/neo-otg-only.dtbo
+          test "$(fdtget -t s /tmp/neo-check.dtb /soc/usb@1c1a000 status)" = disabled
+          test "$(fdtget -t s /tmp/neo-check.dtb /soc/usb@1c1a400 status)" = disabled
+          rm -f /tmp/neo-check.dtb
+          echo "user_overlays=neo-otg-only" >> /boot/armbianEnv.txt
+
           echo ">>> 256MB RAM tuning"
           # 默认 CMA 会预留约 20% 内存；无显示输出，16M 足够
           echo "extraargs=cma=16M" >> /boot/armbianEnv.txt
