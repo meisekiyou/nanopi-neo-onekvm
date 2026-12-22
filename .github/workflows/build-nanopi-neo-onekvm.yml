@@ -1,0 +1,228 @@
+name: Build NanoPi Neo One-KVM Image
+
+on:
+  push:
+    paths:
+      - .github/workflows/build-nanopi-neo-onekvm.yml
+  workflow_dispatch:
+    inputs:
+      armbian_ref:
+        description: "Armbian 构建框架分支：auto = 最新稳定分支 (vYY.MM)，也可填 main"
+        default: auto
+      onekvm_ref:
+        description: "One-KVM Release：auto = 最新（含预发布），也可填具体 tag，如 v261208"
+        default: auto
+      release:
+        description: "系统版本"
+        type: choice
+        default: trixie
+        options: [trixie, bookworm]
+      kernel_branch:
+        description: "内核分支：current = LTS，edge = 较新的主线"
+        type: choice
+        default: current
+        options: [current, edge]
+      publish:
+        description: "发布到 GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Armbian image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      RELEASE: ${{ inputs.release || 'trixie' }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch || 'current' }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+
+      - name: Checkout Armbian build framework
+        id: armbian
+        env:
+          WANT: ${{ inputs.armbian_ref || 'auto' }}
+        run: |
+          set -euo pipefail
+          repo=https://github.com/armbian/build.git
+          ref="$WANT"
+          if [ "$ref" = auto ]; then
+            ref=$(git ls-remote --heads "$repo" | grep -oE 'refs/heads/v[0-9]{2}\.[0-9]{2}$' \
+              | sed 's|refs/heads/||' | sort -V | tail -1)
+          fi
+          git clone --depth 1 --branch "$ref" "$repo" build
+          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Download One-KVM release deb
+        id: onekvm
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.onekvm_ref || 'auto' }}
+        run: |
+          set -euo pipefail
+          # 选出 tag 最新、且带有 armhf deb 的 Release
+          gh api 'repos/mofeng-git/One-KVM/releases?per_page=50' > releases.json
+          read -r tag url < <(jq -r --arg want "$WANT" '
+            [ .[] | select($want == "auto" or .tag_name == $want)
+              | .tag_name as $tag | .assets[]
+              | select(.name | test("^one-kvm_.*_armhf\\.deb$"))
+              | {tag: $tag, url: .browser_download_url} ]
+            | sort_by(.tag) | last // empty | "\(.tag) \(.url)"' releases.json) || {
+            echo "::error::没有找到 One-KVM Release ($WANT) 的 armhf deb"; exit 1; }
+          deb=build/userpatches/overlay/one-kvm.deb
+          mkdir -p "$(dirname "$deb")"
+          curl -fsSL --retry 3 -o "$deb" "$url"
+          dpkg-deb --info "$deb"
+          test "$(dpkg-deb -f "$deb" Architecture)" = armhf
+          {
+            echo "ref=$tag"
+            echo "version=$(dpkg-deb -f "$deb" Version)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Download ttyd (web terminal)
+        working-directory: build/userpatches/overlay
+        run: |
+          curl -fsSL --retry 3 -o ttyd \
+            https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.armhf
+          echo "8240c8438b68d3b10b0e1a4e7c914d70fca6a7606b516f40bf40adfa1044d801  ttyd" | sha256sum -c
+
+      - name: Prepare One-KVM default config
+        working-directory: build/userpatches/overlay
+        # H3 的 MUSB 控制器只有 4 个 IN / 4 个 OUT 端点。One-KVM 默认的 4 个 HID 功能
+        # 会把端点占满，再开虚拟 U 盘就会绑定失败。这里预先关掉“多媒体键”，
+        # 键盘 + 相对鼠标 + 绝对鼠标 + 虚拟 U 盘刚好用完 4 个。
+        run: |
+          python3 - <<'PY'
+          import json, sqlite3
+          config = {"hid": {"otg_profile": "custom", "otg_functions": {
+              "keyboard": True, "mouse_relative": True,
+              "mouse_absolute": True, "consumer": False}}}
+          db = sqlite3.connect("one-kvm.db")
+          db.execute("""CREATE TABLE IF NOT EXISTS config (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              updated_at TEXT NOT NULL DEFAULT (datetime('now')))""")
+          db.execute("INSERT INTO config (key, value) VALUES ('app_config', ?)",
+                     (json.dumps(config),))
+          db.commit()
+          db.close()
+          PY
+
+      - name: Write image customization script
+        run: |
+          cat > build/userpatches/customize-image.sh <<'CUSTOMIZE'
+          #!/bin/bash
+          # 由 Armbian 在目标系统的 chroot 中执行，任何一步失败都会中止构建
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          SRC=/tmp/overlay
+
+          echo ">>> One-KVM"
+          install -d -m 755 /etc/one-kvm
+          install -m 600 "$SRC/one-kvm.db" /etc/one-kvm/one-kvm.db
+          install -m 755 "$SRC/ttyd" /usr/bin/ttyd
+          apt-get update
+          apt-get install -y --no-install-recommends "$SRC/one-kvm.deb" device-tree-compiler
+          systemctl enable one-kvm.service
+          # 在 qemu 下真正运行一次，提前发现缺库或 ABI 不匹配
+          /usr/bin/one-kvm --version
+
+          echo ">>> USB OTG"
+          # Armbian 默认加载 g_serial，会独占唯一的 UDC，One-KVM 就无法创建键鼠设备
+          echo libcomposite > /etc/modules
+          echo "blacklist g_serial" > /etc/modprobe.d/one-kvm-otg.conf
+          # 主线设备树已把 NEO 的 OTG 口设为 peripheral，这里只做校验
+          dtb=$(find /boot/ -name sun8i-h3-nanopi-neo.dtb | head -n 1)
+          test -n "$dtb"
+          node=/soc/usb@1c19000
+          test "$(fdtget -t s "$dtb" "$node" dr_mode)" = peripheral
+          test "$(fdtget -t s "$dtb" "$node" status)" = okay
+
+          echo ">>> 256MB RAM tuning"
+          # 默认 CMA 会预留约 20% 内存；无显示输出，16M 足够
+          echo "extraargs=cma=16M" >> /boot/armbianEnv.txt
+          # /run 默认是内存的 10%，过小时 systemd 会拒绝 daemon-reload
+          install -d /etc/initramfs-tools/conf.d
+          echo "RUNSIZE=32M" > /etc/initramfs-tools/conf.d/one-kvm-lowmem.conf
+          # 日志只留少量在内存里；zram swap 保持 Armbian 默认（开启）
+          echo "ENABLED=false" >> /etc/default/armbian-ramlog
+          install -d /etc/systemd/journald.conf.d
+          printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=4M\n' \
+            > /etc/systemd/journald.conf.d/one-kvm-lowmem.conf
+          # 避免后台 apt 任务和 KVM 抢内存（仍可手动 apt update）
+          systemctl mask apt-daily.timer apt-daily-upgrade.timer
+          install -d /etc/systemd/system/one-kvm.service.d
+          printf '[Service]\nEnvironment=MALLOC_ARENA_MAX=2\nOOMScoreAdjust=-800\n' \
+            > /etc/systemd/system/one-kvm.service.d/lowmem.conf
+
+          apt-get clean
+          echo ">>> customization finished"
+          CUSTOMIZE
+          chmod +x build/userpatches/customize-image.sh
+          bash -n build/userpatches/customize-image.sh
+
+      - name: Build image
+        working-directory: build
+        run: |
+          ./compile.sh build \
+            BOARD=nanopineo \
+            BRANCH="$KERNEL_BRANCH" \
+            RELEASE="$RELEASE" \
+            BUILD_MINIMAL=yes \
+            BUILD_DESKTOP=no \
+            KERNEL_CONFIGURE=no \
+            COMPRESS_OUTPUTIMAGE=sha,xz
+
+      - name: Collect image
+        id: out
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sudo find build/output/images -type f -name '*.img.xz*' -exec cp -v {} out/ \;
+          sudo chown -R "$USER" out
+          ls -lh out
+          test -n "$(find out -name '*.img.xz')"
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: armbian-logs
+          path: build/output/logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nanopi-neo-onekvm-image
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release
+        if: github.event_name == 'push' || inputs.publish
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: neo-onekvm-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: NanoPi Neo One-KVM ${{ steps.onekvm.outputs.version }} (${{ steps.onekvm.outputs.ref }})
+          fail_on_unmatched_files: true
+          files: out/*
+          body: |
+            - One-KVM: ${{ steps.onekvm.outputs.version }} (`${{ steps.onekvm.outputs.ref }}`)
+            - Armbian: `${{ steps.armbian.outputs.ref }}` / ${{ env.RELEASE }} / 内核 ${{ env.KERNEL_BRANCH }}
+            - Web: `http://<设备IP>:8080`，首次访问会进入初始化向导
+            - SSH: `root` / `1234`，首次登录会要求修改密码
